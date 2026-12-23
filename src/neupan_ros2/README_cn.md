@@ -253,11 +253,14 @@ enable_robot_marker: true     # 仅保留机器人可视化
 | 参数 | 说明 | 默认值 | 推荐范围 |
 |------|------|--------|----------|
 | `control_frequency` | 规划和控制循环频率（Hz） | `50.0` | `10.0 - 100.0` |
+| `path_resample_spacing` | 全局路径按弧长重采样间距（米） | `0.05` | 按地图分辨率设置 |
+| `path_heading_smoothing_distance` | 参考航向平滑窗口距离（米） | `0.15` | `0` 表示不平滑输入航向 |
 
 **调优指南：**
 - **高速机器人**（>1 m/s）：50-100 Hz 以实现响应式控制
 - **低速机器人**（<0.5 m/s）：20-30 Hz 即可，节省 CPU
 - **嵌入式平台**：从 30 Hz 开始，根据需要增加
+- 输出角速度变化率限制使用 `planner.yaml` 中的 `robot.max_acce[1]`；碰撞、到达或传感器超时时仍立即输出零速度。
 
 完整参数文档请参见 [config/robots/simulation/robot.yaml](config/robots/simulation/robot.yaml) 和 [config/robots/simulation/planner.yaml](config/robots/simulation/planner.yaml)。
 

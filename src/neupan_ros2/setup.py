@@ -47,7 +47,13 @@ setup(
     keywords=['ROS'],
     entry_points={
         'console_scripts': [
-            'neupan_node = neupan_ros2.neupan_node:main'
+            'neupan_node = neupan_ros2.neupan_node:main',
+            'nav2_global_path_bridge = '
+            'neupan_ros2.nav2_global_path_bridge:main',
+            'obstacle_scan_fusion = '
+            'neupan_ros2.obstacle_scan_fusion:main',
+            'stall_replan_watchdog = '
+            'neupan_ros2.stall_replan_watchdog:main',
         ],
     },
 )

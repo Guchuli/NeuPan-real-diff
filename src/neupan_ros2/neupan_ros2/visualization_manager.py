@@ -12,7 +12,8 @@ Date: 2025.11.15
 
 from math import sin, cos
 
-from geometry_msgs.msg import Quaternion
+import numpy as np
+from geometry_msgs.msg import Point, Quaternion
 from visualization_msgs.msg import MarkerArray, Marker
 
 
@@ -299,6 +300,33 @@ class VisualizationManager:
             marker.pose.position.y = marker_y
             marker.pose.position.z = 0.0
             marker.pose.orientation = self._yaw_to_quat(theta)
+        elif hasattr(robot_config, "vertices"):
+            vertices = np.asarray(robot_config.vertices, dtype=float)
+            if (
+                vertices.ndim != 2
+                or vertices.shape[0] != 2
+                or vertices.shape[1] < 3
+            ):
+                return None
+
+            x = float(robot_state[0, 0])
+            y = float(robot_state[1, 0])
+            theta = float(robot_state[2, 0])
+            cos_theta = cos(theta)
+            sin_theta = sin(theta)
+
+            marker.type = Marker.LINE_STRIP
+            marker.scale.x = 0.02
+            marker.pose.orientation.w = 1.0
+            for vertex_x, vertex_y in vertices.T:
+                point = Point()
+                point.x = x + vertex_x * cos_theta - vertex_y * sin_theta
+                point.y = y + vertex_x * sin_theta + vertex_y * cos_theta
+                point.z = 0.02
+                marker.points.append(point)
+            marker.points.append(marker.points[0])
+        else:
+            return None
 
         return marker
 

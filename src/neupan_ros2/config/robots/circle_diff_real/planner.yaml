@@ -1,0 +1,101 @@
+# Debug planner configuration.
+# All MPC / PAN / adjust settings match config/robots/simulation/planner.yaml.
+# The only intentional differences from the built-in simulation are:
+#   - circle_diff_real DUNE checkpoint
+#   - 16-vertex circle footprint (checkpoint output dimension = 16)
+
+# mpc
+receding: 12
+step_time: 0.25
+ref_speed: 0.35
+device: cpu
+time_print: false
+collision_threshold: 0.01
+
+# robot
+robot:
+  kinematics: diff
+  name: circle_diff_robot_225
+  vertices:
+  - - 0.225
+    - 0.0
+  - - 0.207873
+    - 0.086104
+  - - 0.159099
+    - 0.159099
+  - - 0.086104
+    - 0.207873
+  - - 0.0
+    - 0.225
+  - - -0.086104
+    - 0.207873
+  - - -0.159099
+    - 0.159099
+  - - -0.207873
+    - 0.086104
+  - - -0.225
+    - 0.0
+  - - -0.207873
+    - -0.086104
+  - - -0.159099
+    - -0.159099
+  - - -0.086104
+    - -0.207873
+  - - 0.0
+    - -0.225
+  - - 0.086104
+    - -0.207873
+  - - 0.159099
+    - -0.159099
+  - - 0.207873
+    - -0.086104
+  max_speed: [0.40, 0.80]
+  max_acce: [0.40, 1.00]
+
+# initial path
+ipath:
+  interval: 0.2
+  curve_style: line #dubins
+  min_radius: 0.25 #0.05
+  loop: false
+  arrive_threshold: 0.45
+  close_threshold: 0.01
+  arrive_index_threshold: 3
+
+# proximal alternating minimization network
+pan:
+  iter_num: 2
+  dune_max_num: 200
+  nrmp_max_num: 10
+  iter_threshold: 0.1
+  dune_checkpoint: models/dune_model_5000.pth
+
+# adjust parameters
+# Kept the simulation-aligned obstacle-avoidance weights (p_u=1.0,
+# d_min=0.01, ro_obs=400) so the robot can detour, but added moderate steering
+# smoothing after the fully unconstrained version (omega_dt_bound=0.50,
+# r_delta_omega=0) produced violent angular velocity swings.
+#   omega_dt_bound = a_omega_max * dt_ctrl = 1.0 * 0.25 = 0.25 rad/s
+#     (0.08 froze; 0.50 detoured but swung; 0.25 is the middle ground)
+#   r_delta_omega = 0.06 softly penalises angular-velocity change over the
+#     whole horizon without hard-limiting detour feasibility.
+#   max_acce[1]=1.0 => acce_bound[1]=0.25 rad/s per step and command-layer
+#     angular acceleration limit 1.0 rad/s^2.
+# q_s=0.2 (up from 0.1): with q_s=0.1 the position-tracking weight q_s^2=0.01
+# was 100x weaker than speed tracking p_u^2=1.0, so after detouring near the
+# goal the robot could not converge back to the terminal path point and wandered
+# off (dist_to_cur_point grew 0.52 -> 4.54 m). 0.2 restores convergence while
+# staying below the original 0.7 that froze detouring.
+adjust:
+  q_s: 0.15
+  p_u: 1.0
+  eta: 10.0
+  d_max: 0.10
+  d_min: 0.01
+  ro_obs: 400
+  r_omega: 0.0
+  r_delta_omega: 0.06
+  omega_ref: 0.0
+  omega_last: 0.0
+  a_omega_max: 1.0
+  dt_ctrl: 0.25

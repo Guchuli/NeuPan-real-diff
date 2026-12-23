@@ -9,8 +9,10 @@ planning algorithm, and publishes velocity commands to control the robot.
 Developer: Han Ruihua <hanrh@connect.hku.hk>  Li Chengyang <kevinladlee@gmail.com>
 Date: 2025.04.08
 """
+import math
 import os
 import threading
+import time
 import traceback
 from typing import Optional, Tuple, Dict, Any, List
 
@@ -18,7 +20,13 @@ import numpy as np
 import numpy.typing as npt
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, QoSReliabilityPolicy
+from rclpy.qos import (
+    QoSProfile,
+    QoSReliabilityPolicy,
+    DurabilityPolicy,
+    ReliabilityPolicy,
+)
+from std_msgs.msg import Bool
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallbackGroup
 from ament_index_python.packages import get_package_share_directory
@@ -39,7 +47,9 @@ except ImportError as e:
 
 # Import local modules
 from neupan_ros2.visualization_manager import VisualizationManager
+from neupan_ros2.diagnostics import DiagnosticsRecorder
 from neupan_ros2.utils import yaw_to_quat, quat_to_yaw
+from neupan_ros2.path_utils import resample_path
 
 
 class NeupanCore(Node):
@@ -88,7 +98,18 @@ class NeupanCore(Node):
         self.declare_parameter("refresh_initial_path", False)
         self.declare_parameter("flip_angle", False)
         self.declare_parameter("include_initial_path_direction", False)
+        self.declare_parameter("goal_generates_initial_path", True)
+        self.declare_parameter("scan_timeout", 0.3)
         self.declare_parameter("control_frequency", 50.0)  # Control loop frequency in Hz
+        self.declare_parameter("path_resample_spacing", 0.05)
+        self.declare_parameter("path_heading_smoothing_distance", 0.15)
+
+        # Command smoothing parameters
+        self.declare_parameter("direct_mpc_command", False)
+        self.declare_parameter("cmd_linear_filter_tau", 0.12)
+        self.declare_parameter("cmd_angular_filter_tau", 0.12)
+        self.declare_parameter("cmd_angular_deadband", 0.02)
+        self.declare_parameter("cmd_angular_accel_safety_factor", 1.5)
 
         # Visualization control parameters
         self.declare_parameter("enable_visualization", True)
@@ -107,6 +128,7 @@ class NeupanCore(Node):
         self.declare_parameter("scan_topic", "/scan")
         self.declare_parameter("plan_input_topic", "/plan")
         self.declare_parameter("goal_topic", "/goal_pose")
+        self.declare_parameter("arrive_topic", "/neupan/arrive")
 
         # === Configuration Loading ===
         # Get robot configuration directory (set by launch file)
@@ -197,6 +219,54 @@ class NeupanCore(Node):
             self.get_parameter("include_initial_path_direction")
             .get_parameter_value().bool_value
         )
+        self.path_resample_spacing = (
+            self.get_parameter("path_resample_spacing")
+            .get_parameter_value().double_value
+        )
+        self.path_heading_smoothing_distance = (
+            self.get_parameter("path_heading_smoothing_distance")
+            .get_parameter_value().double_value
+        )
+        if self.path_resample_spacing <= 0.0:
+            raise ValueError("path_resample_spacing must be greater than zero")
+        if self.path_heading_smoothing_distance < 0.0:
+            raise ValueError(
+                "path_heading_smoothing_distance cannot be negative"
+            )
+        self._direct_mpc_command = (
+            self.get_parameter("direct_mpc_command")
+            .get_parameter_value().bool_value
+        )
+        self._linear_filter_tau = max(
+            0.0,
+            self.get_parameter("cmd_linear_filter_tau")
+            .get_parameter_value().double_value,
+        )
+        self._angular_filter_tau = max(
+            0.0,
+            self.get_parameter("cmd_angular_filter_tau")
+            .get_parameter_value().double_value,
+        )
+        self._angular_deadband = max(
+            0.0,
+            self.get_parameter("cmd_angular_deadband")
+            .get_parameter_value().double_value,
+        )
+        self._angular_accel_safety_factor = max(
+            1.0,
+            self.get_parameter("cmd_angular_accel_safety_factor")
+            .get_parameter_value().double_value,
+        )
+        self.goal_generates_initial_path = (
+            self.get_parameter("goal_generates_initial_path")
+            .get_parameter_value().bool_value
+        )
+        self.scan_timeout = (
+            self.get_parameter("scan_timeout")
+            .get_parameter_value().double_value
+        )
+        if self.scan_timeout <= 0.0:
+            raise ValueError("scan_timeout must be greater than zero")
 
         self.enable_visualization = (
             self.get_parameter("enable_visualization")
@@ -226,13 +296,74 @@ class NeupanCore(Node):
 
         pan = {'dune_checkpoint': self.dune_checkpoint}
         self.neupan_planner = neupan.init_from_yaml(self.planner_config_file, pan=pan)
+        max_acce = np.asarray(
+            self.neupan_planner.robot.max_acce, dtype=float
+        ).reshape(-1)
+        if (
+            max_acce.size < 2
+            or not np.isfinite(max_acce[0])
+            or max_acce[0] <= 0.0
+            or not np.isfinite(max_acce[1])
+            or max_acce[1] <= 0.0
+        ):
+            raise ValueError(
+                "The planner must define positive linear and angular "
+                "max_acce values"
+            )
+        max_speed = np.asarray(
+            self.neupan_planner.robot.max_speed, dtype=float
+        ).reshape(-1)
+        if (
+            max_speed.size < 2
+            or not np.isfinite(max_speed[0])
+            or max_speed[0] <= 0.0
+            or not np.isfinite(max_speed[1])
+            or max_speed[1] <= 0.0
+        ):
+            raise ValueError(
+                "The planner must define positive linear and angular "
+                "max_speed values"
+            )
+        self._max_speed_linear = float(max_speed[0])
+        self._max_speed_angular = float(max_speed[1])
 
-        # Log robot dimensions for verification
+        self._linear_command_acceleration = float(max_acce[0])
+        self._angular_command_acceleration = float(max_acce[1])
+        self._last_command_linear_x = 0.0
+        self._last_command_angular_z = 0.0
+        self._last_command_time = time.monotonic()
         self.get_logger().info(
-            f"Robot dimensions - Length: {self.neupan_planner.robot.length:.3f}m, "
-            f"Width: {self.neupan_planner.robot.width:.3f}m"
+            "Command acceleration limits: "
+            f"linear {self._linear_command_acceleration:.3f} m/s^2, "
+            f"angular {self._angular_command_acceleration:.3f} rad/s^2"
         )
-        if hasattr(self.neupan_planner.robot, 'wheelbase') and self.neupan_planner.robot.wheelbase is not None:
+        if self._direct_mpc_command:
+            self.get_logger().info(
+                "Direct MPC command mode enabled: "
+                "angular filter, deadband and acceleration clamp are bypassed"
+            )
+
+        # Report footprint bounds; polygon robots need not define length/width.
+        footprint_vertices = np.asarray(
+            self.neupan_planner.robot.vertices, dtype=float
+        )
+        if (
+            footprint_vertices.ndim != 2
+            or footprint_vertices.shape[0] != 2
+            or footprint_vertices.shape[1] < 3
+        ):
+            raise ValueError(
+                "Planner robot footprint must be a 2xN vertex array with N >= 3"
+            )
+        footprint_size = np.ptp(footprint_vertices, axis=1)
+        self.get_logger().info(
+            f"Robot footprint bounds - X: {footprint_size[0]:.3f}m, "
+            f"Y: {footprint_size[1]:.3f}m"
+        )
+        if (
+            hasattr(self.neupan_planner.robot, 'wheelbase')
+            and self.neupan_planner.robot.wheelbase is not None
+        ):
             self.get_logger().info(
                 f"Robot wheelbase: {self.neupan_planner.robot.wheelbase:.3f}m"
             )
@@ -248,6 +379,11 @@ class NeupanCore(Node):
         self.stop: bool = False  # Emergency stop flag from collision detection
         self.arrive: bool = False  # Goal reached flag
         self.goal: Optional[npt.NDArray] = None  # (3, 1) target goal [x, y, theta]
+        self.last_valid_scan_time: Optional[float] = None
+        self._last_path_signature = None
+        self._last_path_update_time = 0.0
+
+        self.diag = DiagnosticsRecorder(self)
 
         self.vel_pub = self.create_publisher(
             Twist,
@@ -269,6 +405,16 @@ class NeupanCore(Node):
             self.get_parameter("initial_path_topic").get_parameter_value().string_value,
             10
         )
+        self.arrive_pub = self.create_publisher(
+            Bool,
+            self.get_parameter("arrive_topic").get_parameter_value().string_value,
+            QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            ),
+        )
+        self._last_arrive_state: Optional[bool] = None
 
         # Initialize visualization manager (handles all visualization independently)
         viz_config = {
@@ -449,14 +595,26 @@ class NeupanCore(Node):
 
         # Step 2: Execute planning OUTSIDE lock (10-50ms)
         # (allows other threads to access shared state)
+        omega_last = None
+        if self.neupan_planner.robot.kinematics == 'diff':
+            omega_last = float(self._last_command_angular_z)
+        solve_start = time.perf_counter()
         action, info = self.neupan_planner(
-            robot_state_copy, obstacle_points_copy
+            robot_state_copy, obstacle_points_copy, omega_last=omega_last
         )
+        if info is not None:
+            info["solve_time"] = time.perf_counter() - solve_start
 
         # Step 3: Write back results inside lock (< 0.1 μs)
         with self._state_lock:
             self.stop = info["stop"]
             self.arrive = info["arrive"]
+
+        # Publish arrival state (latched, on change) for watchdog / external consumers
+        arrive_now = bool(info["arrive"])
+        if arrive_now != self._last_arrive_state:
+            self._last_arrive_state = arrive_now
+            self.arrive_pub.publish(Bool(data=arrive_now))
 
         # Logging outside lock
         if not has_obstacles:
@@ -500,6 +658,19 @@ class NeupanCore(Node):
         vel_msg = self.generate_twist_msg(action, info["stop"], info["arrive"])
         self.vel_pub.publish(vel_msg)
 
+        diag = getattr(self, 'diag', None)
+        if diag is not None:
+            obstacle_count = (
+                self.obstacle_points.shape[1]
+                if self.obstacle_points is not None
+                else 0
+            )
+            diag.record(
+                action, info, vel_msg, self.robot_state,
+                self.neupan_planner, obstacle_count=obstacle_count,
+                obstacle_points=self.obstacle_points,
+            )
+
         # Visualization (delegated to visualization manager)
         self.viz_manager.publish_visualization(
             self.neupan_planner, self.robot_state
@@ -510,8 +681,25 @@ class NeupanCore(Node):
 
         Note: Fine-grained locking is handled within each helper method.
         """
-        # Step 1: Get robot transform (locks internally for robot_state write)
+        # Initialize/update robot_state before scan_callback can transform scans.
         if not self._get_robot_transform():
+            with self._state_lock:
+                self.obstacle_points = None
+            self._publish_zero_velocity()
+            return
+
+        if (
+            self.last_valid_scan_time is None
+            or time.monotonic() - self.last_valid_scan_time > self.scan_timeout
+        ):
+            with self._state_lock:
+                self.obstacle_points = None
+            self._publish_zero_velocity()
+            self.get_logger().warn(
+                f"Obstacle scan timed out (>{self.scan_timeout:.2f}s); "
+                "publishing zero velocity",
+                throttle_duration_sec=1.0,
+            )
             return
 
         # Step 2: Validate planning prerequisites (locks internally for state read)
@@ -559,6 +747,7 @@ class NeupanCore(Node):
             # Update obstacle_points with lock
             with self._state_lock:
                 self.obstacle_points = None
+                self.last_valid_scan_time = time.monotonic()
             self.get_logger().warn(
                 "No valid scan points after filtering",
                 throttle_duration_sec=1.0
@@ -585,6 +774,7 @@ class NeupanCore(Node):
             # Lock only for writing shared state
             with self._state_lock:
                 self.obstacle_points = transformed_points
+                self.last_valid_scan_time = time.monotonic()
 
             self.get_logger().info(
                 f"Laser scan initialized with {transformed_points.shape[1]} "
@@ -592,7 +782,14 @@ class NeupanCore(Node):
             )
             return transformed_points
 
-        except tf2_ros.LookupException:
+        except (
+            tf2_ros.LookupException,
+            tf2_ros.ConnectivityException,
+            tf2_ros.ExtrapolationException,
+        ):
+            with self._state_lock:
+                self.obstacle_points = None
+                self.last_valid_scan_time = None
             self.get_logger().debug(
                 f"Waiting for transform from {self.lidar_frame} to {self.map_frame}",
                 throttle_duration_sec=1.0
@@ -608,54 +805,98 @@ class NeupanCore(Node):
         """
         n_poses = len(path.poses)
         if n_poses == 0:
+            self.get_logger().warning("Ignoring empty global path")
             return
+
+        if path.header.frame_id != self.map_frame:
+            self.get_logger().error(
+                f"Path frame '{path.header.frame_id}' does not match "
+                f"planner frame '{self.map_frame}'"
+            )
+            return
+
+        path_signature = (
+            n_poses,
+            round(path.poses[0].pose.position.x, 3),
+            round(path.poses[0].pose.position.y, 3),
+            round(path.poses[-1].pose.position.x, 3),
+            round(path.poses[-1].pose.position.y, 3),
+            round(quat_to_yaw(path.poses[-1].pose.orientation), 3),
+        )
+        current_time = time.monotonic()
+        last_path_signature = getattr(self, '_last_path_signature', None)
+        last_path_update_time = getattr(self, '_last_path_update_time', 0.0)
+        if (
+            path_signature == last_path_signature
+            and current_time - last_path_update_time < 0.5
+        ):
+            self.get_logger().debug(
+                "Ignoring duplicate global path received within 0.5s"
+            )
+            return
+
+        self._last_path_signature = path_signature
+        self._last_path_update_time = current_time
 
         self.get_logger().info(f"Received new path with {n_poses} waypoints")
 
-        # Optimized: single-pass extraction with transpose
         if self.include_initial_path_direction:
-            # Extract x, y, and orientation in one pass
             data = [
                 (p.pose.position.x, p.pose.position.y,
                  quat_to_yaw(p.pose.orientation))
                 for p in path.poses
             ]
-            xs, ys, thetas = np.array(data).T
+            path_data = np.array(data)
+            coords = path_data[:, :2]
+            input_headings = path_data[:, 2]
         else:
             self.get_logger().debug(
                 "Using path gradient for direction "
                 "(include_initial_path_direction=False)", once=True
             )
-
-            # Extract x, y in one pass
-            coords = [
+            coords = np.array([
                 (p.pose.position.x, p.pose.position.y) for p in path.poses
-            ]
-            xs, ys = np.array(coords).T
+            ])
+            input_headings = None
 
-            # Vectorized gradient computation using np.diff
-            dx = np.diff(xs, append=xs[-1])
-            dy = np.diff(ys, append=ys[-1])
-            thetas = np.arctan2(dy, dx)
+        try:
+            coords, thetas = resample_path(
+                coords,
+                self.path_resample_spacing,
+                headings=input_headings,
+                heading_smoothing_distance=(
+                    self.path_heading_smoothing_distance
+                ),
+            )
+        except ValueError as exc:
+            self.get_logger().error(f"Invalid global path: {exc}")
+            return
 
-            # For the last point, use direction from second-to-last point
-            if n_poses > 1:
-                thetas[-1] = thetas[-2]
+        self.get_logger().info(
+            f"Resampled global path to {coords.shape[0]} points at "
+            f"{self.path_resample_spacing:.3f}m spacing"
+        )
 
-        # Vectorized array construction for better performance
-        ones = np.ones(n_poses)
-        # Shape: (4, n_poses)
-        initial_point_array = np.vstack([xs, ys, thetas, ones])
+        initial_point_array = np.vstack([
+            coords.T,
+            thetas,
+            np.ones(coords.shape[0]),
+        ])
 
         # Convert to list of column vectors for planner API compatibility
         initial_point_list = [
-            initial_point_array[:, i:i + 1] for i in range(n_poses)
+            initial_point_array[:, i:i + 1]
+            for i in range(coords.shape[0])
         ]
 
         with self._state_lock:
             if (self.neupan_planner.initial_path is None
                     or self.refresh_initial_path):
                 self.neupan_planner.set_initial_path(initial_point_list)
+                self.neupan_planner.reset()
+                diag = getattr(self, 'diag', None)
+                if diag is not None:
+                    diag.on_path_update()
 
     def goal_callback(self, goal: PoseStamped) -> None:
         """Update goal and regenerate initial path.
@@ -675,6 +916,10 @@ class NeupanCore(Node):
             f"New goal set - x: {x:.2f}m, y: {y:.2f}m, "
             f"theta: {theta:.2f}rad"
         )
+
+        if not self.goal_generates_initial_path:
+            self.goal = new_goal
+            return
 
         # Check if robot state is ready
         if self.robot_state is None:
@@ -761,19 +1006,157 @@ class NeupanCore(Node):
             Twist message (zero velocity if stopped/arrived or vel is None)
 
         """
-        if vel is None:
+        if vel is None or stop or arrive:
+            self._reset_angular_command_filter()
             return Twist()
 
-        speed = float(vel[0, 0])
-        steer = float(vel[1, 0])
+        requested_speed = float(vel[0, 0])
+        requested_steer = float(vel[1, 0])
+        current_time = time.monotonic()
 
-        if stop or arrive:
-            return Twist()
-        else:
+        if getattr(self, '_direct_mpc_command', False):
+            max_speed_linear = getattr(
+                self, '_max_speed_linear', float('inf')
+            )
+            max_speed_angular = getattr(
+                self, '_max_speed_angular', float('inf')
+            )
+            speed = float(np.clip(
+                requested_speed, -max_speed_linear, max_speed_linear
+            ))
+            steer = float(np.clip(
+                requested_steer, -max_speed_angular, max_speed_angular
+            ))
+            self._last_command_linear_x = speed
+            self._last_command_angular_z = steer
+            self._last_command_time = current_time
+
             action = Twist()
             action.linear.x = speed
             action.angular.z = steer
             return action
+
+        elapsed = max(0.0, current_time - self._last_command_time)
+
+        linear_filter_tau = getattr(self, '_linear_filter_tau', 0.0)
+        angular_filter_tau = getattr(self, '_angular_filter_tau', 0.0)
+        angular_deadband = getattr(self, '_angular_deadband', 0.0)
+        linear_acceleration = getattr(
+            self, '_linear_command_acceleration', float('inf')
+        )
+        last_linear_x = getattr(self, '_last_command_linear_x', 0.0)
+
+        if linear_filter_tau > 0.0:
+            alpha_v = 1.0 - math.exp(-elapsed / linear_filter_tau)
+        else:
+            alpha_v = 1.0
+        if angular_filter_tau > 0.0:
+            alpha_w = 1.0 - math.exp(-elapsed / angular_filter_tau)
+        else:
+            alpha_w = 1.0
+
+        desired_speed = (
+            last_linear_x + alpha_v * (requested_speed - last_linear_x)
+        )
+        desired_steer = (
+            self._last_command_angular_z
+            + alpha_w * (requested_steer - self._last_command_angular_z)
+        )
+        if (
+            abs(requested_steer) < angular_deadband
+            and abs(desired_steer) < angular_deadband
+        ):
+            desired_steer = 0.0
+
+        max_speed_change = linear_acceleration * elapsed
+        angular_accel_safety_factor = getattr(
+            self, '_angular_accel_safety_factor', 1.0
+        )
+        max_steer_change = (
+            self._angular_command_acceleration
+            * elapsed
+            * angular_accel_safety_factor
+        )
+        speed_change = np.clip(
+            desired_speed - last_linear_x,
+            -max_speed_change,
+            max_speed_change,
+        )
+        steer_change = np.clip(
+            desired_steer - self._last_command_angular_z,
+            -max_steer_change,
+            max_steer_change,
+        )
+
+        speed = last_linear_x + float(speed_change)
+        steer = self._last_command_angular_z + float(steer_change)
+        self._last_command_linear_x = speed
+        self._last_command_angular_z = steer
+        self._last_command_time = current_time
+
+        action = Twist()
+        action.linear.x = speed
+        action.angular.z = steer
+        return action
+
+    def _reset_angular_command_filter(self) -> None:
+        self._last_command_linear_x = 0.0
+        self._last_command_angular_z = 0.0
+        self._last_command_time = time.monotonic()
+
+    def _publish_zero_velocity(self) -> None:
+        self._reset_angular_command_filter()
+        self.vel_pub.publish(Twist())
+
+
+def _apply_cpu_affinity() -> None:
+    """Bind this process to the CPU core list from NEUPAN_CPU_CORE.
+
+    Accepts comma separated cores/ranges, e.g. ``7``, ``3-7`` or ``3,5,7``.
+    Set NEUPAN_CPU_AFFINITY=false to disable.
+    """
+    if os.environ.get('NEUPAN_CPU_AFFINITY', 'true').strip().lower() in (
+        '0', 'false', 'no', 'off'
+    ):
+        return
+
+    spec = os.environ.get('NEUPAN_CPU_CORE', '').strip()
+    if not spec:
+        return
+
+    cores = set()
+    try:
+        for item in spec.split(','):
+            item = item.strip()
+            if not item:
+                continue
+            if '-' in item:
+                start, end = item.split('-', 1)
+                cores.update(range(int(start), int(end) + 1))
+            else:
+                cores.add(int(item))
+    except ValueError as exc:
+        print(
+            f'[neupan_node] Invalid NEUPAN_CPU_CORE={spec!r}: {exc}',
+            flush=True,
+        )
+        return
+
+    if not cores:
+        return
+
+    try:
+        os.sched_setaffinity(0, cores)
+        print(
+            f'[neupan_node] CPU affinity set to cores: '
+            f'{sorted(cores)}',
+            flush=True,
+        )
+    except (AttributeError, OSError, ValueError) as exc:
+        print(
+            f'[neupan_node] Failed to set CPU affinity: {exc}',
+            flush=True,
+        )
 
 
 def main(args=None):
@@ -783,6 +1166,7 @@ def main(args=None):
         args: Command-line arguments (optional)
 
     """
+    _apply_cpu_affinity()
     rclpy.init(args=args)
 
     neupan_node = None
